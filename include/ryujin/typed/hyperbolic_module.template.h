@@ -417,6 +417,25 @@ namespace ryujin
         return all_below_diagonal;
       }
     }
+
+
+    /**
+     * Internally used: the name of the computing timer of step @p step_no.
+     */
+    inline std::string scoped_name(const int step_no, const std::string &name)
+    {
+      return "time step [H] " + std::to_string(step_no) + " - " + name;
+    }
+
+
+    /**
+     * Internally used: the name of the compute kernel of step @p step_no.
+     */
+    inline std::string loop_name(const int step_no)
+    {
+      return "hyperbolic_kernel_" +
+             dealii::Utilities::int_to_string(step_no, 2);
+    }
   } // namespace
 
 
@@ -426,88 +445,150 @@ namespace ryujin
       StageVectors stage_state_vectors,
       StageWeights stage_weights,
       StateVector<Number> &new_state_vector,
-      Number t,
+      Number /*t*/,
       Number tau,
       Number tau_max /*= std::numeric_limits<Number>::max()*/) const
   {
-    switch (stage_state_vectors.size()) {
-    case 0:
-      return forward_euler_step<0>(old_state_vector,
-                                   stage_state_vectors,
-                                   stage_weights,
-                                   new_state_vector,
-                                   t,
-                                   tau,
-                                   tau_max);
-    case 1:
-      return forward_euler_step<1>(old_state_vector,
-                                   stage_state_vectors,
-                                   stage_weights,
-                                   new_state_vector,
-                                   t,
-                                   tau,
-                                   tau_max);
-    case 2:
-      return forward_euler_step<2>(old_state_vector,
-                                   stage_state_vectors,
-                                   stage_weights,
-                                   new_state_vector,
-                                   t,
-                                   tau,
-                                   tau_max);
-    case 3:
-      return forward_euler_step<3>(old_state_vector,
-                                   stage_state_vectors,
-                                   stage_weights,
-                                   new_state_vector,
-                                   t,
-                                   tau,
-                                   tau_max);
-    case 4:
-      return forward_euler_step<4>(old_state_vector,
-                                   stage_state_vectors,
-                                   stage_weights,
-                                   new_state_vector,
-                                   t,
-                                   tau,
-                                   tau_max);
-    default:
-      AssertThrow(false, dealii::ExcMessage("Unsupported number of stages."));
-      __builtin_trap();
-    }
-  }
-
-
-  template <typename HD, int dim, typename Number>
-  template <int stages>
-  Number HyperbolicModule<HD, dim, Number>::forward_euler_step(
-      const StateVector<Number> &old_state_vector,
-      StageVectors stage_state_vectors,
-      StageWeights stage_weights,
-      StateVector<Number> &new_state_vector,
-      Number /*t*/,
-      Number tau,
-      Number tau_max) const
-  {
-    Assert(stage_state_vectors.size() == stages &&
-               stage_weights.size() == stages,
-           dealii::ExcMessage("The number of stage state vectors and stage "
-                              "weights must match the number of stages."));
-
     RYUJIN_DEBUG_ANNOUNCE();
 
     using MemorySpace = selected_memory_space_t;
 
     copy_to_memory_space<MemorySpace>(
         old_state_vector, StateVectorPart::state, StateVectorPart::precomputed);
-    for (int s = 0; s < stages; ++s)
-      copy_to_memory_space<MemorySpace>(stage_state_vectors[s].get(),
+    for (const auto &stage_state_vector : stage_state_vectors)
+      copy_to_memory_space<MemorySpace>(stage_state_vector.get(),
                                         StateVectorPart::state,
                                         StateVectorPart::precomputed);
     move_to_memory_space<MemorySpace>(new_state_vector, StateVectorPart::state);
 
-    auto &[old_U, old_Q, old_U_dynamic, old_Q_dynamic] = old_state_vector;
-    auto &new_U = new_state_vector.state;
+    /* A flag signalling that a restart is necessary. */
+    *restart_needed_.view() = 0;
+
+    /* Step 2, 3: Compute d_ij, alpha_i, and the maximal time-step size: */
+
+    tau_max = compute_dij_and_alpha(old_state_vector, tau_max);
+
+    {
+      ComputingTimer::Scope scope("time step [X] _ - synchronization barriers");
+
+      /*
+       * MPI Barrier: Synchronize the maximal time-step size. This has to
+       * happen either over the global, or the local subrange communicator:
+       */
+      tau_max = Utilities::MPI::min(
+          tau_max, mpi_ensemble_.synchronization_communicator());
+
+      AssertThrow(
+          !std::isnan(tau_max) && !std::isinf(tau_max) && tau_max > 0.,
+          ExcMessage(
+              "I'm sorry, Dave. I'm afraid I can't do that.\nWe crashed."));
+
+      tau = (tau == Number(0.) ? tau_max : tau);
+
+#ifdef DEBUG_OUTPUT
+      std::cout << "        computed tau_max = " << tau_max
+                << " (CFL = " << this->cfl_ << ")" << std::endl;
+      std::cout << "        step with tau    = " << tau << std::endl;
+#endif
+
+      /* We need to signal a restart if the enforced tau is too wacky: */
+      *restart_needed_.view() =
+          (tau > this->acceptable_tau_max_ratio_ * tau_max);
+
+      /* Don't bother with computing the update step, signal a restart: */
+      if (*restart_needed_.view() && this->id_violation_strategy_ ==
+                                         IDViolationStrategy::raise_exception) {
+        this->n_restarts_++;
+        /* Suggest a restart with tau_max: */
+#ifdef DEBUG_OUTPUT
+        std::cout << "        signalling restart (suggested_tau_max = "
+                  << tau_max << ")" << std::endl;
+#endif
+
+        throw Restart{tau_max};
+      }
+    }
+
+    /* Step 4: Low-order update, also compute limiter bounds, R_i: */
+
+    low_order_update(old_state_vector,
+                     stage_state_vectors,
+                     stage_weights,
+                     new_state_vector,
+                     tau);
+
+    /* Step 5: Compute second part of P_ij, and l_ij (first round): */
+
+    compute_pij_and_lij(new_state_vector, tau);
+
+    /* Step 6, 7: Perform high-order update: */
+
+    high_order_update(new_state_vector);
+
+    /*
+     * Pass through the dynamic state
+     */
+    new_state_vector.dynamic_state = old_state_vector.dynamic_state;
+
+    /*
+     * Do we have to restart?
+     */
+
+    {
+      ComputingTimer::Scope scope("time step [X] _ - synchronization barriers");
+
+      /*
+       * Synchronize whether we have to restart the time step. Even though
+       * the restart condition itself only affects the local ensemble we
+       * nevertheless need to synchronize the flag in case we perform
+       * synchronized global time steps. (Otherwise different ensembles
+       * might end up with a different time step.)
+       *
+       * The host view reads the flag back from the selected memory space.
+       */
+      int &restart_flag = *restart_needed_.view();
+      restart_flag = Utilities::MPI::logical_or(
+          restart_flag != 0, mpi_ensemble_.synchronization_communicator());
+    }
+
+    if (*restart_needed_.view()) {
+      switch (this->id_violation_strategy_) {
+      case IDViolationStrategy::warn:
+        this->n_warnings_++;
+#ifdef DEBUG_OUTPUT
+        std::cout << "        raised warning, CFL/IDP violation encountered "
+                  << std::endl;
+#endif
+        break;
+      case IDViolationStrategy::raise_exception:
+        this->n_restarts_++;
+        /* Suggest a restart with tau_max: */
+#ifdef DEBUG_OUTPUT
+        std::cout << "        signalling restart (suggested_tau_max = "
+                  << tau_max << ")" << std::endl;
+#endif
+        throw Restart{tau_max};
+      }
+    }
+
+    /* Poison all values that are left invalid after the update step: */
+    debug_poison_invalid_values(new_state_vector, *offline_data_);
+
+    /* Return the time step size tau: */
+    return tau;
+  }
+
+
+  template <typename HD, int dim, typename Number>
+  Number HyperbolicModule<HD, dim, Number>::compute_dij_and_alpha(
+      const StateVector<Number> &old_state_vector, Number tau_max) const
+  {
+    RYUJIN_DEBUG_ANNOUNCE();
+
+    using MemorySpace = selected_memory_space_t;
+
+    const auto &old_U = old_state_vector.state;
+    const auto &old_Q = old_state_vector.precomputed;
 
     /*
      * Taking a view<>() might imply implicit memory space transfers. Let's
@@ -516,46 +597,19 @@ namespace ryujin
     if (have_separate_memory_spaces)
       ComputingTimer::timer("time step [X] _ - memory space transfers").start();
 
-    constexpr bool equilibrated_states =
-        Concept::HyperbolicSystemViewEquilibratesStates<View, dim, Number>;
-
     /* Index ranges for the iteration over the sparsity pattern : */
 
     const unsigned int n_internal = offline_data_->n_locally_internal();
     const unsigned int n_owned = offline_data_->n_locally_owned();
 
-    /* Sparsity pattern, matrices, boundary information: */
-
     const auto sparsity_simd_view =
         offline_data_->sparsity_pattern().template view<MemorySpace>();
 
-    const auto mass_matrix_view =
-        offline_data_->mass_matrix().template view<MemorySpace>();
     const auto lumped_mass_matrix_view =
         offline_data_->lumped_mass_matrix().template view<1, MemorySpace>();
-    const auto lumped_mass_matrix_inverse_view =
-        offline_data_->lumped_mass_matrix_inverse()
-            .template view<1, MemorySpace>();
 
     const auto cij_matrix_view =
         offline_data_->cij_matrix().template view<MemorySpace>();
-
-    /*
-     * The mass_matrix_inverse and incidence_matrix objects are only
-     * initialized (and accessed) for a discontinuous ansatz:
-     */
-    const bool have_discontinuous_ansatz =
-        offline_data_->have_discontinuous_ansatz();
-    using MatrixReadView =
-        decltype(offline_data_->mass_matrix().template view<MemorySpace>());
-    const auto mass_matrix_inverse_view =
-        have_discontinuous_ansatz
-            ? offline_data_->mass_matrix_inverse().template view<MemorySpace>()
-            : MatrixReadView{};
-    const auto incidence_matrix_view =
-        have_discontinuous_ansatz
-            ? offline_data_->incidence_matrix().template view<MemorySpace>()
-            : MatrixReadView{};
 
     const auto *coupling_boundary_pairs =
         offline_data_->coupling_boundary_pairs().template view<MemorySpace>();
@@ -565,15 +619,7 @@ namespace ryujin
     const Number measure_of_omega_inverse =
         Number(1.) / offline_data_->measure_of_omega();
 
-    /* Temporary matrices: */
-
     const auto dij_matrix_view = dij_matrix_.template view<MemorySpace>();
-    const auto lij_matrix_view = lij_matrix_.template view<MemorySpace>();
-    const auto lij_matrix_next_view =
-        lij_matrix_next_.template view<MemorySpace>();
-    const auto pij_matrix_view = pij_matrix_.template view<MemorySpace>();
-
-    /* Vectors: */
 
     const auto initial_precomputed_view =
         initial_precomputed_
@@ -584,35 +630,7 @@ namespace ryujin
     const auto old_precomputed_view =
         old_Q.template view<n_precomputed_values, MemorySpace>();
 
-    /*
-     * FIXME GPU: std::array::operator[] is not device capable.
-     * Use a Kokkos::Array for wrapping for the time being:
-     */
-
-    using HyperbolicVectorView = std::remove_const_t<decltype(old_U_view)>;
-    using PrecomputedVectorView =
-        std::remove_const_t<decltype(old_precomputed_view)>;
-
-    Kokkos::Array<HyperbolicVectorView, stages> stage_U_view;
-    Kokkos::Array<PrecomputedVectorView, stages> stage_precomputed_view;
-    Kokkos::Array<Number, stages> stage_weight;
-    for (int s = 0; s < stages; ++s) {
-      const auto &[U_s, Q_s, U_dynamic_s, Q_dynamic_s] =
-          stage_state_vectors[s].get();
-      stage_U_view[s] = U_s.template view<problem_dimension, MemorySpace>();
-      stage_precomputed_view[s] =
-          Q_s.template view<n_precomputed_values, MemorySpace>();
-      stage_weight[s] = stage_weights[s];
-    }
-
-    const auto new_U_view =
-        new_U.template view<problem_dimension, MemorySpace>();
-
     const auto alpha_view = alpha_.template view<1, MemorySpace>();
-    const auto bounds_view = bounds_.template view<n_bounds, MemorySpace>();
-    const auto dirichlet_mask_view =
-        dirichlet_mask_.template view<1, MemorySpace>();
-    const auto r_view = r_.template view<problem_dimension, MemorySpace>();
 
     if (have_separate_memory_spaces)
       ComputingTimer::timer("time step [X] _ - memory space transfers").stop();
@@ -629,34 +647,8 @@ namespace ryujin
     const auto indicator_views =
         make_select_view<dim, Number, MemorySpace>(indicator_);
 
-    const auto limiter_views =
-        make_select_view<dim, Number, MemorySpace>(limiter_);
-    const auto n_limiter_iterations =
-        limiter_.template view<dim, Number>().iterations();
-
     const auto wave_speed_estimator_views =
         make_select_view<dim, Number, MemorySpace>(wave_speed_estimator_);
-
-    /*
-     * Lambdas for creating the computing timer and loop strings:
-     */
-
-    int step_no = 1;
-
-    const auto scoped_name = [&step_no](const auto &name,
-                                        const bool advance = true) {
-      advance || step_no--;
-      return "time step [H] " + std::to_string(++step_no) + " - " + name;
-    };
-
-    const auto loop_name = [&step_no]() {
-      return "hyperbolic_kernel_" + Utilities::int_to_string(step_no, 2);
-    };
-
-    /* A flag signalling that a restart is necessary. */
-    Mirrored<int> restart_needed("hyperbolic_module_restart_needed",
-                                 TransferPolicy::implicit_transfers);
-    *restart_needed.view() = 0;
 
     /*
      * -------------------------------------------------------------------------
@@ -684,7 +676,7 @@ namespace ryujin
      * -------------------------------------------------------------------------
      */
     {
-      ComputingTimer::Scope scope(scoped_name("compute d_ij, and alpha_i"));
+      ComputingTimer::Scope scope(scoped_name(2, "compute d_ij, and alpha_i"));
 
       const auto body = [=](auto sentinel, unsigned int i) {
         using T = decltype(sentinel);
@@ -744,7 +736,7 @@ namespace ryujin
         alpha_view.template write_entry<T>(indicator_view.alpha(hd_i), i);
       };
 
-      loop<MemorySpace, Number>(loop_name(), body, 0, n_internal, n_owned);
+      loop<MemorySpace, Number>(loop_name(2), body, 0, n_internal, n_owned);
 
       alpha_view.update_ghost_values();
     }
@@ -757,7 +749,7 @@ namespace ryujin
 
     {
       ComputingTimer::Scope scope(
-          scoped_name("compute bdry d_ij, diag d_ii, and tau_max"));
+          scoped_name(3, "compute bdry d_ij, diag d_ii, and tau_max"));
 
       /*
        * Complete d_ij at boundary:
@@ -813,7 +805,7 @@ namespace ryujin
         dij_matrix_view.write_entry(std::max(d_ij, d_ji), i, col_idx);
       };
 
-      loop<MemorySpace, Number>(loop_name() + 'a',
+      loop<MemorySpace, Number>(loop_name(3) + 'a',
                                 body_boundary,
                                 0,
                                 /*no vectorization*/ 0,
@@ -891,57 +883,182 @@ namespace ryujin
       };
 
       reduction_loop<MemorySpace, Reduction::min>(
-          loop_name() + 'b', body, tau_max, 0, n_owned);
+          loop_name(3) + 'b', body, tau_max, 0, n_owned);
     }
-
-    {
-      ComputingTimer::Scope scope("time step [X] _ - synchronization barriers");
-
-      /*
-       * MPI Barrier: Synchronize the maximal time-step size. This has to
-       * happen either over the global, or the local subrange communicator:
-       */
-      tau_max = Utilities::MPI::min(
-          tau_max, mpi_ensemble_.synchronization_communicator());
-
-      AssertThrow(
-          !std::isnan(tau_max) && !std::isinf(tau_max) && tau_max > 0.,
-          ExcMessage(
-              "I'm sorry, Dave. I'm afraid I can't do that.\nWe crashed."));
-
-      tau = (tau == Number(0.) ? tau_max : tau);
-
-#ifdef DEBUG_OUTPUT
-      std::cout << "        computed tau_max = " << tau_max << " (CFL = " << cfl
-                << ")" << std::endl;
-      std::cout << "        step with tau    = " << tau << std::endl;
-#endif
-
-      /* We need to signal a restart if the enforced tau is too wacky: */
-      *restart_needed.view() =
-          (tau > this->acceptable_tau_max_ratio_ * tau_max);
-
-      /* Don't bother with computing the update step, signal a restart: */
-      if (*restart_needed.view() && this->id_violation_strategy_ ==
-                                        IDViolationStrategy::raise_exception) {
-        this->n_restarts_++;
-        /* Suggest a restart with tau_max: */
-#ifdef DEBUG_OUTPUT
-        std::cout << "        signalling restart (suggested_tau_max = "
-                  << tau_max << ")" << std::endl;
-#endif
-
-        throw Restart{tau_max};
-      }
-    }
-
-    /* moves the "boolean" to device memory space: */
-    int *restart_needed_view = restart_needed.view<MemorySpace>();
 
 #ifdef DEBUG
     /*  Exchange d_ij so that we can check for symmetry: */
     dij_matrix_view.update_ghost_rows();
 #endif
+
+    return tau_max;
+  }
+
+
+  template <typename HD, int dim, typename Number>
+  void HyperbolicModule<HD, dim, Number>::low_order_update(
+      const StateVector<Number> &old_state_vector,
+      StageVectors stage_state_vectors,
+      StageWeights stage_weights,
+      StateVector<Number> &new_state_vector,
+      Number tau) const
+  {
+    switch (stage_state_vectors.size()) {
+    case 0:
+      return low_order_update<0>(old_state_vector,
+                                 stage_state_vectors,
+                                 stage_weights,
+                                 new_state_vector,
+                                 tau);
+    case 1:
+      return low_order_update<1>(old_state_vector,
+                                 stage_state_vectors,
+                                 stage_weights,
+                                 new_state_vector,
+                                 tau);
+    case 2:
+      return low_order_update<2>(old_state_vector,
+                                 stage_state_vectors,
+                                 stage_weights,
+                                 new_state_vector,
+                                 tau);
+    case 3:
+      return low_order_update<3>(old_state_vector,
+                                 stage_state_vectors,
+                                 stage_weights,
+                                 new_state_vector,
+                                 tau);
+    case 4:
+      return low_order_update<4>(old_state_vector,
+                                 stage_state_vectors,
+                                 stage_weights,
+                                 new_state_vector,
+                                 tau);
+    default:
+      AssertThrow(false, dealii::ExcMessage("Unsupported number of stages."));
+      __builtin_trap();
+    }
+  }
+
+
+  template <typename HD, int dim, typename Number>
+  template <int stages>
+  void HyperbolicModule<HD, dim, Number>::low_order_update(
+      const StateVector<Number> &old_state_vector,
+      StageVectors stage_state_vectors,
+      StageWeights stage_weights,
+      StateVector<Number> &new_state_vector,
+      Number tau) const
+  {
+    Assert(stage_state_vectors.size() == stages &&
+               stage_weights.size() == stages,
+           dealii::ExcMessage("The number of stage state vectors and stage "
+                              "weights must match the number of stages."));
+
+    RYUJIN_DEBUG_ANNOUNCE();
+
+    using MemorySpace = selected_memory_space_t;
+
+    const auto &old_U = old_state_vector.state;
+    const auto &old_Q = old_state_vector.precomputed;
+    auto &new_U = new_state_vector.state;
+
+    /*
+     * Taking a view<>() might imply implicit memory space transfers. Let's
+     * account for them in our computing timers.
+     */
+    if (have_separate_memory_spaces)
+      ComputingTimer::timer("time step [X] _ - memory space transfers").start();
+
+    constexpr bool equilibrated_states =
+        Concept::HyperbolicSystemViewEquilibratesStates<View, dim, Number>;
+
+    /* Index ranges for the iteration over the sparsity pattern : */
+
+    const unsigned int n_internal = offline_data_->n_locally_internal();
+    const unsigned int n_owned = offline_data_->n_locally_owned();
+
+    const auto sparsity_simd_view =
+        offline_data_->sparsity_pattern().template view<MemorySpace>();
+
+    const auto mass_matrix_view =
+        offline_data_->mass_matrix().template view<MemorySpace>();
+    const auto lumped_mass_matrix_view =
+        offline_data_->lumped_mass_matrix().template view<1, MemorySpace>();
+    const auto lumped_mass_matrix_inverse_view =
+        offline_data_->lumped_mass_matrix_inverse()
+            .template view<1, MemorySpace>();
+
+    const auto cij_matrix_view =
+        offline_data_->cij_matrix().template view<MemorySpace>();
+
+    /*
+     * The mass_matrix_inverse and incidence_matrix objects are only
+     * initialized (and accessed) for a discontinuous ansatz:
+     */
+    const bool have_discontinuous_ansatz =
+        offline_data_->have_discontinuous_ansatz();
+    using MatrixReadView =
+        decltype(offline_data_->mass_matrix().template view<MemorySpace>());
+    const auto incidence_matrix_view =
+        have_discontinuous_ansatz
+            ? offline_data_->incidence_matrix().template view<MemorySpace>()
+            : MatrixReadView{};
+
+    const Number measure_of_omega_inverse =
+        Number(1.) / offline_data_->measure_of_omega();
+
+    const auto dij_matrix_view = dij_matrix_.template view<MemorySpace>();
+    const auto pij_matrix_view = pij_matrix_.template view<MemorySpace>();
+
+    const auto initial_precomputed_view =
+        initial_precomputed_
+            .template view<n_initial_precomputed_values, MemorySpace>();
+
+    const auto old_U_view =
+        old_U.template view<problem_dimension, MemorySpace>();
+    const auto old_precomputed_view =
+        old_Q.template view<n_precomputed_values, MemorySpace>();
+
+    /*
+     * FIXME GPU: std::array::operator[] is not device capable.
+     * Use a Kokkos::Array for wrapping for the time being:
+     */
+
+    using HyperbolicVectorView = std::remove_const_t<decltype(old_U_view)>;
+    using PrecomputedVectorView =
+        std::remove_const_t<decltype(old_precomputed_view)>;
+
+    Kokkos::Array<HyperbolicVectorView, stages> stage_U_view;
+    Kokkos::Array<PrecomputedVectorView, stages> stage_precomputed_view;
+    Kokkos::Array<Number, stages> stage_weight;
+    for (int s = 0; s < stages; ++s) {
+      const auto &[U_s, Q_s, U_dynamic_s, Q_dynamic_s] =
+          stage_state_vectors[s].get();
+      stage_U_view[s] = U_s.template view<problem_dimension, MemorySpace>();
+      stage_precomputed_view[s] =
+          Q_s.template view<n_precomputed_values, MemorySpace>();
+      stage_weight[s] = stage_weights[s];
+    }
+
+    const auto new_U_view =
+        new_U.template view<problem_dimension, MemorySpace>();
+
+    const auto alpha_view = alpha_.template view<1, MemorySpace>();
+    const auto bounds_view = bounds_.template view<n_bounds, MemorySpace>();
+    const auto r_view = r_.template view<problem_dimension, MemorySpace>();
+
+    [[maybe_unused]] int *restart_needed_view =
+        restart_needed_.template view<MemorySpace>();
+
+    if (have_separate_memory_spaces)
+      ComputingTimer::timer("time step [X] _ - memory space transfers").stop();
+
+    const auto hyperbolic_system_views =
+        make_select_view<dim, Number, MemorySpace>(*hyperbolic_system_);
+
+    const auto limiter_views =
+        make_select_view<dim, Number, MemorySpace>(limiter_);
 
     /*
      * -------------------------------------------------------------------------
@@ -951,7 +1068,7 @@ namespace ryujin
 
     {
       ComputingTimer::Scope scope(
-          scoped_name("l.-o. update, compute bounds, r_i, and p_ij"));
+          scoped_name(4, "l.-o. update, compute bounds, r_i, and p_ij"));
 
       const Number weight =
           -std::accumulate(stage_weights.begin(), stage_weights.end(), -1.);
@@ -1209,10 +1326,10 @@ namespace ryujin
        */
       if (have_discontinuous_ansatz) {
         loop<MemorySpace, Number>(
-            loop_name(), body, 0, n_internal, n_owned, std::true_type{});
+            loop_name(4), body, 0, n_internal, n_owned, std::true_type{});
       } else {
         loop<MemorySpace, Number>(
-            loop_name(), body, 0, n_internal, n_owned, std::false_type{});
+            loop_name(4), body, 0, n_internal, n_owned, std::false_type{});
       }
 
       r_view.update_ghost_values();
@@ -1225,6 +1342,75 @@ namespace ryujin
         bounds_view.update_ghost_values();
       }
     }
+  }
+
+
+  template <typename HD, int dim, typename Number>
+  void HyperbolicModule<HD, dim, Number>::compute_pij_and_lij(
+      const StateVector<Number> &new_state_vector, Number tau) const
+  {
+    RYUJIN_DEBUG_ANNOUNCE();
+
+    using MemorySpace = selected_memory_space_t;
+
+    const auto &new_U = new_state_vector.state;
+
+    /*
+     * Taking a view<>() might imply implicit memory space transfers. Let's
+     * account for them in our computing timers.
+     */
+    if (have_separate_memory_spaces)
+      ComputingTimer::timer("time step [X] _ - memory space transfers").start();
+
+    /* Index ranges for the iteration over the sparsity pattern : */
+
+    const unsigned int n_internal = offline_data_->n_locally_internal();
+    const unsigned int n_owned = offline_data_->n_locally_owned();
+
+    const auto sparsity_simd_view =
+        offline_data_->sparsity_pattern().template view<MemorySpace>();
+
+    const auto mass_matrix_view =
+        offline_data_->mass_matrix().template view<MemorySpace>();
+    const auto lumped_mass_matrix_view =
+        offline_data_->lumped_mass_matrix().template view<1, MemorySpace>();
+    const auto lumped_mass_matrix_inverse_view =
+        offline_data_->lumped_mass_matrix_inverse()
+            .template view<1, MemorySpace>();
+
+    /*
+     * The mass_matrix_inverse and incidence_matrix objects are only
+     * initialized (and accessed) for a discontinuous ansatz:
+     */
+    const bool have_discontinuous_ansatz =
+        offline_data_->have_discontinuous_ansatz();
+    using MatrixReadView =
+        decltype(offline_data_->mass_matrix().template view<MemorySpace>());
+    const auto mass_matrix_inverse_view =
+        have_discontinuous_ansatz
+            ? offline_data_->mass_matrix_inverse().template view<MemorySpace>()
+            : MatrixReadView{};
+
+    const auto lij_matrix_view = lij_matrix_.template view<MemorySpace>();
+    const auto pij_matrix_view = pij_matrix_.template view<MemorySpace>();
+
+    const auto new_U_view =
+        new_U.template view<problem_dimension, MemorySpace>();
+
+    const auto bounds_view = bounds_.template view<n_bounds, MemorySpace>();
+    const auto dirichlet_mask_view =
+        dirichlet_mask_.template view<1, MemorySpace>();
+    const auto r_view = r_.template view<problem_dimension, MemorySpace>();
+
+    int *restart_needed_view = restart_needed_.template view<MemorySpace>();
+
+    if (have_separate_memory_spaces)
+      ComputingTimer::timer("time step [X] _ - memory space transfers").stop();
+
+    const auto limiter_views =
+        make_select_view<dim, Number, MemorySpace>(limiter_);
+    const auto n_limiter_iterations =
+        limiter_.template view<dim, Number>().iterations();
 
     /*
      * -------------------------------------------------------------------------
@@ -1233,7 +1419,7 @@ namespace ryujin
      */
 
     if (n_limiter_iterations != 0) {
-      ComputingTimer::Scope scope(scoped_name("compute p_ij, and l_ij"));
+      ComputingTimer::Scope scope(scoped_name(5, "compute p_ij, and l_ij"));
 
       const auto body = [=](auto sentinel,
                             auto have_discontinuous_ansatz,
@@ -1371,7 +1557,7 @@ namespace ryujin
        */
       const auto dispatch = [&](auto have_discontinuous_ansatz) {
         if (!limit_at_dirichlet_boundaries_)
-          loop<MemorySpace, Number>(loop_name(),
+          loop<MemorySpace, Number>(loop_name(5),
                                     body,
                                     0,
                                     n_internal,
@@ -1379,7 +1565,7 @@ namespace ryujin
                                     have_discontinuous_ansatz,
                                     std::true_type{});
         else
-          loop<MemorySpace, Number>(loop_name(),
+          loop<MemorySpace, Number>(loop_name(5),
                                     body,
                                     0,
                                     n_internal,
@@ -1396,6 +1582,66 @@ namespace ryujin
 
       lij_matrix_view.update_ghost_rows();
     }
+  }
+
+
+  template <typename HD, int dim, typename Number>
+  void HyperbolicModule<HD, dim, Number>::high_order_update(
+      StateVector<Number> &new_state_vector) const
+  {
+    RYUJIN_DEBUG_ANNOUNCE();
+
+    using MemorySpace = selected_memory_space_t;
+
+    auto &new_U = new_state_vector.state;
+
+    /*
+     * Taking a view<>() might imply implicit memory space transfers. Let's
+     * account for them in our computing timers.
+     */
+    if (have_separate_memory_spaces)
+      ComputingTimer::timer("time step [X] _ - memory space transfers").start();
+
+    /* Index ranges for the iteration over the sparsity pattern : */
+
+    const unsigned int n_internal = offline_data_->n_locally_internal();
+    const unsigned int n_owned = offline_data_->n_locally_owned();
+
+    const auto sparsity_simd_view =
+        offline_data_->sparsity_pattern().template view<MemorySpace>();
+
+    /*
+     * The mass_matrix_inverse and incidence_matrix objects are only
+     * initialized (and accessed) for a discontinuous ansatz:
+     */
+    const bool have_discontinuous_ansatz =
+        offline_data_->have_discontinuous_ansatz();
+
+    const auto lij_matrix_view = lij_matrix_.template view<MemorySpace>();
+    const auto lij_matrix_next_view =
+        lij_matrix_next_.template view<MemorySpace>();
+    const auto pij_matrix_view = pij_matrix_.template view<MemorySpace>();
+
+    const auto new_U_view =
+        new_U.template view<problem_dimension, MemorySpace>();
+
+    const auto bounds_view = bounds_.template view<n_bounds, MemorySpace>();
+    const auto dirichlet_mask_view =
+        dirichlet_mask_.template view<1, MemorySpace>();
+
+    [[maybe_unused]] int *restart_needed_view =
+        restart_needed_.template view<MemorySpace>();
+
+    if (have_separate_memory_spaces)
+      ComputingTimer::timer("time step [X] _ - memory space transfers").stop();
+
+    [[maybe_unused]] const auto hyperbolic_system_views =
+        make_select_view<dim, Number, MemorySpace>(*hyperbolic_system_);
+
+    const auto limiter_views =
+        make_select_view<dim, Number, MemorySpace>(limiter_);
+    const auto n_limiter_iterations =
+        limiter_.template view<dim, Number>().iterations();
 
     /*
      * -------------------------------------------------------------------------
@@ -1411,8 +1657,8 @@ namespace ryujin
       bool last_round = (pass + 1 == n_limiter_iterations);
 
       std::string additional_step = (last_round ? "" : ", next l_ij");
-      ComputingTimer::Scope scope(
-          scoped_name("symmetrize l_ij, h.-o. update" + additional_step));
+      ComputingTimer::Scope scope(scoped_name(
+          6 + pass, "symmetrize l_ij, h.-o. update" + additional_step));
 
       const auto lij_view = (n_limiter_iterations == 2 && last_round)
                                 ? lij_matrix_next_view
@@ -1521,68 +1767,25 @@ namespace ryujin
       };
 
       if (!limit_at_dirichlet_boundaries_)
-        loop<MemorySpace, Number>(
-            loop_name(), body, 0, n_internal, n_owned, std::true_type{});
+        loop<MemorySpace, Number>(loop_name(6 + pass),
+                                  body,
+                                  0,
+                                  n_internal,
+                                  n_owned,
+                                  std::true_type{});
       else
-        loop<MemorySpace, Number>(
-            loop_name(), body, 0, n_internal, n_owned, std::false_type{});
+        loop<MemorySpace, Number>(loop_name(6 + pass),
+                                  body,
+                                  0,
+                                  n_internal,
+                                  n_owned,
+                                  std::false_type{});
 
       if (!last_round) {
         lij_matrix_next_view.update_ghost_rows();
       }
     } /* limiter_iter_ */
-
-    /*
-     * Pass through the dynamic state
-     */
-    new_state_vector.dynamic_state = old_U_dynamic;
-
-    /*
-     * Do we have to restart?
-     */
-
-    {
-      ComputingTimer::Scope scope("time step [X] _ - synchronization barriers");
-
-      /*
-       * Synchronize whether we have to restart the time step. Even though
-       * the restart condition itself only affects the local ensemble we
-       * nevertheless need to synchronize the flag in case we perform
-       * synchronized global time steps. (Otherwise different ensembles
-       * might end up with a different time step.)
-       *
-       * The host view reads the flag back from the selected memory space.
-       */
-      int &restart_flag = *restart_needed.view();
-      restart_flag = Utilities::MPI::logical_or(
-          restart_flag != 0, mpi_ensemble_.synchronization_communicator());
-    }
-
-    if (*restart_needed.view()) {
-      switch (this->id_violation_strategy_) {
-      case IDViolationStrategy::warn:
-        this->n_warnings_++;
-#ifdef DEBUG_OUTPUT
-        std::cout << "        raised warning, CFL/IDP violation encountered "
-                  << std::endl;
-#endif
-        break;
-      case IDViolationStrategy::raise_exception:
-        this->n_restarts_++;
-        /* Suggest a restart with tau_max: */
-#ifdef DEBUG_OUTPUT
-        std::cout << "        signalling restart (suggested_tau_max = "
-                  << tau_max << ")" << std::endl;
-#endif
-        throw Restart{tau_max};
-      }
-    }
-
-    /* Poison all values that are left invalid after the update step: */
-    debug_poison_invalid_values(new_state_vector, *offline_data_);
-
-    /* Return the time step size tau: */
-    return tau;
   }
+
 
 } // namespace ryujin

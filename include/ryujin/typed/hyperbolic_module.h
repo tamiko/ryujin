@@ -269,23 +269,68 @@ namespace ryujin
   private:
     //@}
     /**
+     * @name Steps of forward_euler_step()
+     *
+     * The steps operate on state vectors that forward_euler_step() has
+     * transferred to the selected memory space, and communicate through
+     * the vectors and matrices listed under internal data. A step that
+     * detects an invariant domain violation sets the restart_needed_ flag.
+     */
+    //@{
+
+    /**
+     * Step 2 and 3: Compute the graph viscosity d_ij (dij_matrix_) and the
+     * indicator alpha_i (alpha_) for the state @p old_state_vector. The
+     * function returns the minimum of @p tau_max and the maximal time step
+     * size of the locally owned degrees of freedom.
+     */
+    Number compute_dij_and_alpha(const StateVector<Number> &old_state_vector,
+                                 Number tau_max) const;
+
+    /**
+     * Step 4: Perform the low-order update with time step size @p tau and
+     * store the result in @p new_state_vector. The function also computes
+     * the limiter bounds (bounds_), the high-order right hand side r_i
+     * (r_), and the first part of the P_ij (pij_matrix_).
+     */
+    void low_order_update(const StateVector<Number> &old_state_vector,
+                          StageVectors stage_state_vectors,
+                          StageWeights stage_weights,
+                          StateVector<Number> &new_state_vector,
+                          Number tau) const;
+
+    /**
+     * Step 5: Complete the P_ij (pij_matrix_) with the mass matrix
+     * correction and compute the limiter coefficients l_ij (lij_matrix_)
+     * for the low-order update @p new_state_vector.
+     */
+    void compute_pij_and_lij(const StateVector<Number> &new_state_vector,
+                             Number tau) const;
+
+    /**
+     * Step 6 and 7: Perform the high-order update: add the limited P_ij to
+     * the low-order update @p new_state_vector, once for every limiter
+     * iteration.
+     */
+    void high_order_update(StateVector<Number> &new_state_vector) const;
+
+    //@}
+    /**
      * @name Internal methods
      */
     //@{
 
     /**
-     * The implementation of the forward_euler_step() function for a fixed
-     * number of stages @p stages. The forward_euler_step() function dispatches
-     * to it with the number of supplied stage state vectors.
+     * The implementation of the low_order_update() function for a fixed
+     * number of stages @p stages. The low_order_update() function
+     * dispatches to it with the number of supplied stage state vectors.
      */
     template <int stages>
-    Number forward_euler_step(const StateVector<Number> &old_state_vector,
-                              StageVectors stage_state_vectors,
-                              StageWeights stage_weights,
-                              StateVector<Number> &new_state_vector,
-                              Number t,
-                              Number tau,
-                              Number tau_max) const;
+    void low_order_update(const StateVector<Number> &old_state_vector,
+                          StageVectors stage_state_vectors,
+                          StageWeights stage_weights,
+                          StateVector<Number> &new_state_vector,
+                          Number tau) const;
 
     /**
      * Update all boundary values of the hyperbolic state vector component
@@ -356,6 +401,10 @@ namespace ryujin
     mutable SparseMatrix<Number> lij_matrix_;
     mutable SparseMatrix<Number> lij_matrix_next_;
     mutable SparseMatrix<Number, problem_dimension> pij_matrix_;
+
+    /* A flag signalling that a restart of the time step is necessary. */
+    mutable Mirrored<int> restart_needed_{"hyperbolic_module_restart_needed",
+                                          TransferPolicy::implicit_transfers};
 
     //@}
   };
