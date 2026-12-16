@@ -33,10 +33,14 @@ namespace ryujin
    *
    * This module is described in detail in @cite ryujin-2021-1, Alg. 1.
    *
+   * The explicit Euler step forward_euler_step() is composed of the steps
+   * compute_dij_and_alpha(), low_order_update(), compute_pij_and_lij(),
+   * and high_order_update(). A derived class can replace individual steps.
+   *
    * @ingroup Typed
    */
   template <typename HD, int dim, typename Number = double>
-  class HyperbolicModule final : public Interface::HyperbolicModule<dim, Number>
+  class HyperbolicModule : public Interface::HyperbolicModule<dim, Number>
   {
   public:
     /**
@@ -266,7 +270,7 @@ namespace ryujin
      */
     ACCESSOR_READ_ONLY(alpha)
 
-  private:
+  protected:
     //@}
     /**
      * @name Steps of forward_euler_step()
@@ -284,8 +288,9 @@ namespace ryujin
      * function returns the minimum of @p tau_max and the maximal time step
      * size of the locally owned degrees of freedom.
      */
-    Number compute_dij_and_alpha(const StateVector<Number> &old_state_vector,
-                                 Number tau_max) const;
+    virtual Number
+    compute_dij_and_alpha(const StateVector<Number> &old_state_vector,
+                          Number tau_max) const;
 
     /**
      * Step 4: Perform the low-order update with time step size @p tau and
@@ -293,26 +298,27 @@ namespace ryujin
      * the limiter bounds (bounds_), the high-order right hand side r_i
      * (r_), and the first part of the P_ij (pij_matrix_).
      */
-    void low_order_update(const StateVector<Number> &old_state_vector,
-                          StageVectors stage_state_vectors,
-                          StageWeights stage_weights,
-                          StateVector<Number> &new_state_vector,
-                          Number tau) const;
+    virtual void low_order_update(const StateVector<Number> &old_state_vector,
+                                  StageVectors stage_state_vectors,
+                                  StageWeights stage_weights,
+                                  StateVector<Number> &new_state_vector,
+                                  Number tau) const;
 
     /**
      * Step 5: Complete the P_ij (pij_matrix_) with the mass matrix
      * correction and compute the limiter coefficients l_ij (lij_matrix_)
      * for the low-order update @p new_state_vector.
      */
-    void compute_pij_and_lij(const StateVector<Number> &new_state_vector,
-                             Number tau) const;
+    virtual void
+    compute_pij_and_lij(const StateVector<Number> &new_state_vector,
+                        Number tau) const;
 
     /**
      * Step 6 and 7: Perform the high-order update: add the limited P_ij to
      * the low-order update @p new_state_vector, once for every limiter
      * iteration.
      */
-    void high_order_update(StateVector<Number> &new_state_vector) const;
+    virtual void high_order_update(StateVector<Number> &new_state_vector) const;
 
     //@}
     /**
